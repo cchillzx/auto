@@ -1,0 +1,876 @@
+--[[
+	WARNING: Heads up! This script has not been verified by ScriptBlox. Use at your own risk!
+]]
+-- ============================================================
+--  Custom Auto Farm Script
+--  Made For .bucketsrpro
+--  by cchillzx.
+-- ============================================================
+
+-- Rules image (hosted on catbox — downloads once per machine, visible to everyone)
+local RULES_IMAGE_URL  = "https://files.catbox.moe/w18bn7.png"
+local RULES_IMAGE_FILE = "rules_w18bn7.png"   -- unique filename so it re-downloads fresh
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace         = game:GetService("Workspace")
+local UserInputService  = game:GetService("UserInputService")
+
+local LP = Players.LocalPlayer
+
+-- ============================================================
+--  CONFIG (only Auto Farm is toggleable)
+-- ============================================================
+local Config = {
+    Enabled       = true,
+    BehindOffset  = CFrame.new(0, 3, -1),
+    Noclip        = true,
+    AutoStab      = true,
+    AutoThrow     = true,
+    KnifeSpoof    = true,
+    StabDelay     = 0.5,
+    ThrowDelay    = 1.5,
+    KillCooldown  = 0.80,
+    Jitter        = 0.3,
+    GapThreshold  = 10,
+    CooldownDelay = 8,
+    FreezeIdle    = true,
+    MaxTargetDist = 2000,
+    MaxTargetVel  = 500,
+    StaleTimeout  = 3,
+}
+
+if getgenv().__AutoFarmCleanup then
+    pcall(getgenv().__AutoFarmCleanup)
+    getgenv().__AutoFarmCleanup = nil
+end
+
+-- ============================================================
+--  FARM LOGIC
+-- ============================================================
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local UpdateTarget = Remotes:WaitForChild("UpdateTarget")
+local HideTarget   = Remotes:FindFirstChild("HideTarget")
+local ThrowKnife   = Remotes:WaitForChild("ThrowKnife")
+
+local Target = nil
+local targetSetTime = 0
+local lastUpdateTime = nil
+local delayUntil = 0
+
+local targetConn
+local function hookUpdateTarget(remote)
+    if targetConn then targetConn:Disconnect() end
+    targetConn = remote.OnClientEvent:Connect(function(p)
+        if typeof(p) ~= "Instance" or not p:IsA("Player") then
+            Target = nil; targetSetTime = 0; return
+        end
+        if p == LP then
+            Target = nil; targetSetTime = 0; return
+        end
+        local pChar = Workspace:FindFirstChild(p.Name) or p.Character
+        if pChar then
+            local pHum = pChar:FindFirstChildOfClass("Humanoid")
+            if pHum and pHum.Health <= 0 then
+                Target = nil; targetSetTime = 0; return
+            end
+        end
+        local now = os.clock()
+        local gap = lastUpdateTime and (now - lastUpdateTime) or math.huge
+        lastUpdateTime = now
+        Target = p
+        targetSetTime = now
+        if gap > Config.GapThreshold then
+            delayUntil = now + Config.CooldownDelay
+        else
+            delayUntil = 0
+        end
+    end)
+end
+hookUpdateTarget(UpdateTarget)
+
+task.spawn(function()
+    while true do
+        task.wait(2)
+        local current = Remotes:FindFirstChild("UpdateTarget")
+        if current and current ~= UpdateTarget then
+            UpdateTarget = current
+            hookUpdateTarget(current)
+        end
+    end
+end)
+
+if HideTarget then
+    HideTarget.OnClientEvent:Connect(function() Target = nil; targetSetTime = 0 end)
+end
+
+local D = { lastThrow = 0, lastStab = 0, lastKill = 0 }
+
+local function getTargetTextName()
+    local pg = LP:FindFirstChild("PlayerGui")
+    local sg = pg and pg:FindFirstChild("ScreenGui")
+    local ui = sg and sg:FindFirstChild("UI")
+    local t  = ui and ui:FindFirstChild("Target")
+    local tt = t  and t:FindFirstChild("TargetText")
+    if tt and tt.Text and #tt.Text > 1 then
+        local name = tt.Text
+        if name == LP.Name then return nil end
+        local char = Workspace:FindFirstChild(name)
+        local p = Players:FindFirstChild(name)
+        if not char and not (p and p.Character) then return nil end
+        return name
+    end
+    return nil
+end
+
+local function getTargetName()
+    if Target and Target.Parent and Target ~= LP then return Target.Name end
+    return getTargetTextName()
+end
+
+local function getTargetChar()
+    local name = getTargetName()
+    if not name then return nil, nil end
+    local char = Workspace:FindFirstChild(name)
+    if char then return char, name end
+    local p = Players:FindFirstChild(name)
+    if p then return p.Character, name end
+    return nil, name
+end
+
+local function getMyHRP()
+    local char = LP.Character
+    return char and char:FindFirstChild("HumanoidRootPart"), char
+end
+
+local function jitterDelay(base)
+    return base + (math.random() * 2 - 1) * Config.Jitter
+end
+
+local function applyNoclip()
+    if not Config.Noclip then return end
+    local char = LP.Character
+    if not char then return end
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+    end
+end
+
+local function isReady()
+    if not Target then return false, 0 end
+    local now = os.clock()
+    if now >= delayUntil then return true, 0 end
+    return false, delayUntil - now
+end
+
+local function killOnCooldown()
+    local now = os.clock()
+    if now - D.lastKill < Config.KillCooldown then
+        return true, Config.KillCooldown - (now - D.lastKill)
+    end
+    return false, 0
+end
+
+local function clearStaleTarget()
+    if not Target then return end
+    if Target == LP then Target = nil; targetSetTime = 0; return end
+    if not Target.Parent then Target = nil; targetSetTime = 0; return end
+    local char = Workspace:FindFirstChild(Target.Name) or Target.Character
+    if not char and targetSetTime > 0 and os.clock() - targetSetTime > Config.StaleTimeout then
+        Target = nil; targetSetTime = 0
+    end
+end
+
+local function isTargetValid()
+    if not Target then return false end
+    if Target == LP then return false end
+    if not Target.Parent then return false end
+    local targetChar = getTargetChar()
+    if not targetChar then return false end
+    if targetChar == LP.Character then return false end
+    local tHRP = targetChar:FindFirstChild("HumanoidRootPart")
+    if not tHRP then return false end
+    local tHum = targetChar:FindFirstChildOfClass("Humanoid")
+    if tHum and tHum.Health <= 0 then return false end
+    local myHRP = getMyHRP()
+    if myHRP then
+        local dist = (myHRP.Position - tHRP.Position).Magnitude
+        if dist > Config.MaxTargetDist then return false end
+    end
+    local vel = tHRP.AssemblyLinearVelocity
+    if vel and vel.Magnitude > Config.MaxTargetVel then return false end
+    return true
+end
+
+local function doStab()
+    if not Config.AutoStab then return end
+    if killOnCooldown() then return end
+    local now = os.clock()
+    if now - D.lastStab < jitterDelay(Config.StabDelay) then return end
+    if not isTargetValid() then return end
+    local targetChar = getTargetChar()
+    local tHRP = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+    local myHRP = getMyHRP()
+    if not tHRP or not myHRP then return end
+    if (myHRP.Position - tHRP.Position).Magnitude <= 10 then
+        D.lastStab = now
+        D.lastKill = now
+        pcall(function()
+            if LP.PlayerScripts then
+                local h = LP.PlayerScripts:FindFirstChild("localknifehandler")
+                if h and h:FindFirstChild("HitCheck") then
+                    h.HitCheck:Fire(targetChar)
+                end
+            end
+        end)
+    end
+end
+
+local function doThrow()
+    if not Config.AutoThrow then return end
+    if killOnCooldown() then return end
+    local now = os.clock()
+    if now - D.lastThrow < jitterDelay(Config.ThrowDelay) then return end
+    if not isTargetValid() then return end
+    local targetChar = getTargetChar()
+    local tHRP = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+    if not tHRP then return end
+    local myChar = LP.Character
+    local backpack = LP:FindFirstChild("Backpack")
+    if not myChar or not backpack then return end
+    local hum = myChar:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    D.lastThrow = now
+    D.lastKill = now
+    local knife = backpack:FindFirstChild("Knife")
+    if knife then pcall(function() hum:EquipTool(knife) end) end
+    task.wait(0.3)
+    local opts = {0, 1, 2, -1, -2}
+    local function r() return opts[math.random(1, #opts)] end
+    local pos = tHRP.Position
+    local args = {
+        Vector3.new(pos.X + r(), pos.Y + r(), pos.Z + r()), 0,
+        CFrame.new(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1),
+    }
+    pcall(function() ThrowKnife:FireServer(unpack(args)) end)
+    task.wait(0.1)
+    pcall(function() hum:UnequipTools() end)
+end
+
+local function spoofKnifeHost()
+    if not Config.KnifeSpoof then return end
+    if not isTargetValid() then return end
+    local knifeHost = Workspace:FindFirstChild("KnifeHost")
+    if not knifeHost then return end
+    local targetChar = getTargetChar()
+    local baseHitbox = targetChar and targetChar:FindFirstChild("baseHitbox")
+    if not baseHitbox then return end
+    for _, v in ipairs(knifeHost:GetDescendants()) do
+        if v:IsA("Part") and v.Archivable then v.CFrame = baseHitbox.CFrame end
+    end
+end
+
+local steppedConn
+steppedConn = RunService.Stepped:Connect(function()
+    if not Config.Enabled then
+        local myChar = LP.Character
+        local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        if myHRP and myHRP.Anchored then myHRP.Anchored = false end
+        return
+    end
+    local myChar = LP.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHRP then return end
+    applyNoclip()
+    clearStaleTarget()
+    local ready = isReady()
+    local valid = isTargetValid()
+    if ready and valid then
+        if myHRP.Anchored then myHRP.Anchored = false end
+        local targetChar = getTargetChar()
+        local tHRP = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+        if tHRP then
+            myHRP.AssemblyLinearVelocity = Vector3.zero
+            myHRP.AssemblyAngularVelocity = Vector3.zero
+            myHRP.CFrame = tHRP.CFrame * Config.BehindOffset
+        end
+        task.spawn(doStab)
+        task.spawn(doThrow)
+        task.spawn(spoofKnifeHost)
+    else
+        myHRP.AssemblyLinearVelocity = Vector3.zero
+        myHRP.AssemblyAngularVelocity = Vector3.zero
+        if Config.FreezeIdle and not myHRP.Anchored then myHRP.Anchored = true end
+    end
+end)
+
+-- ============================================================
+--  GUI
+-- ============================================================
+local C = {
+    bg       = Color3.fromRGB(14, 14, 20),
+    bgTop    = Color3.fromRGB(22, 22, 32),
+    panel    = Color3.fromRGB(24, 24, 34),
+    row      = Color3.fromRGB(30, 30, 42),
+    border   = Color3.fromRGB(52, 52, 72),
+    accent   = Color3.fromRGB(124, 92, 255),
+    text     = Color3.fromRGB(245, 245, 255),
+    textDim  = Color3.fromRGB(160, 160, 185),
+    textMute = Color3.fromRGB(105, 105, 130),
+    ok       = Color3.fromRGB(75, 230, 140),
+    danger   = Color3.fromRGB(255, 90, 90),
+}
+
+local WIN_W = 420
+local WIN_H = 560
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "CustomAutoFarmGUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = LP:WaitForChild("PlayerGui")
+
+local Window = Instance.new("Frame")
+Window.Name = "Window"
+Window.Size = UDim2.new(0, WIN_W, 0, WIN_H)
+Window.Position = UDim2.new(0.5, -WIN_W/2, 0.5, -WIN_H/2)
+Window.BackgroundColor3 = C.bg
+Window.BorderSizePixel = 0
+Window.Parent = ScreenGui
+
+local WinCorner = Instance.new("UICorner")
+WinCorner.CornerRadius = UDim.new(0, 16)
+WinCorner.Parent = Window
+
+local WinGrad = Instance.new("UIGradient")
+WinGrad.Color = ColorSequence.new{
+    ColorSequenceKeypoint.new(0, C.bgTop),
+    ColorSequenceKeypoint.new(1, C.bg),
+}
+WinGrad.Rotation = 90
+WinGrad.Parent = Window
+
+local WinStroke = Instance.new("UIStroke")
+WinStroke.Thickness = 1.2
+WinStroke.Color = C.border
+WinStroke.Parent = Window
+
+local TITLE_H = 70
+local TitleArea = Instance.new("Frame")
+TitleArea.Size = UDim2.new(1, 0, 0, TITLE_H)
+TitleArea.BackgroundTransparency = 1
+TitleArea.Parent = Window
+
+local AccentDot = Instance.new("Frame")
+AccentDot.Size = UDim2.new(0, 4, 0, 40)
+AccentDot.Position = UDim2.new(0, 18, 0.5, -20)
+AccentDot.BackgroundColor3 = C.accent
+AccentDot.BorderSizePixel = 0
+AccentDot.Parent = TitleArea
+
+local AccentDotCorner = Instance.new("UICorner")
+AccentDotCorner.CornerRadius = UDim.new(1, 0)
+AccentDotCorner.Parent = AccentDot
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -90, 0, 26)
+Title.Position = UDim2.new(0, 34, 0, 12)
+Title.BackgroundTransparency = 1
+Title.Text = "Custom Auto Farm Script"
+Title.TextColor3 = C.text
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 18
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TitleArea
+
+local Subtitle = Instance.new("TextLabel")
+Subtitle.Size = UDim2.new(1, -90, 0, 18)
+Subtitle.Position = UDim2.new(0, 34, 0, 40)
+Subtitle.BackgroundTransparency = 1
+Subtitle.Text = "Made For .bucketsrpro"
+Subtitle.TextColor3 = C.textDim
+Subtitle.Font = Enum.Font.Gotham
+Subtitle.TextSize = 12
+Subtitle.TextXAlignment = Enum.TextXAlignment.Left
+Subtitle.Parent = TitleArea
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 32, 0, 32)
+CloseBtn.Position = UDim2.new(1, -46, 0.5, -16)
+CloseBtn.BackgroundColor3 = C.row
+CloseBtn.BorderSizePixel = 0
+CloseBtn.Text = "×"
+CloseBtn.TextColor3 = C.textDim
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 22
+CloseBtn.AutoButtonColor = false
+CloseBtn.ZIndex = 10
+CloseBtn.Parent = TitleArea
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 8)
+CloseCorner.Parent = CloseBtn
+
+local CloseStroke = Instance.new("UIStroke")
+CloseStroke.Color = C.border
+CloseStroke.Thickness = 1
+CloseStroke.Parent = CloseBtn
+
+CloseBtn.MouseEnter:Connect(function()
+    CloseBtn.BackgroundColor3 = C.danger
+    CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+end)
+CloseBtn.MouseLeave:Connect(function()
+    CloseBtn.BackgroundColor3 = C.row
+    CloseBtn.TextColor3 = C.textDim
+end)
+CloseBtn.MouseButton1Click:Connect(function()
+    if getgenv().__AutoFarmCleanup then
+        getgenv().__AutoFarmCleanup()
+    else
+        ScreenGui:Destroy()
+    end
+end)
+
+local TABBAR_H = 46
+local TABBAR_Y = TITLE_H + 6
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -36, 0, TABBAR_H)
+TabBar.Position = UDim2.new(0, 18, 0, TABBAR_Y)
+TabBar.BackgroundColor3 = C.panel
+TabBar.BorderSizePixel = 0
+TabBar.ZIndex = 1
+TabBar.Parent = Window
+
+local TabBarCorner = Instance.new("UICorner")
+TabBarCorner.CornerRadius = UDim.new(0, 12)
+TabBarCorner.Parent = TabBar
+
+local TabBarStroke = Instance.new("UIStroke")
+TabBarStroke.Color = C.border
+TabBarStroke.Thickness = 1
+TabBarStroke.Transparency = 0.5
+TabBarStroke.Parent = TabBar
+
+local function makeTab(text, x, w)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, w, 1, 0)
+    btn.Position = UDim2.new(0, x, 0, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = text
+    btn.TextColor3 = C.textDim
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.AutoButtonColor = false
+    btn.ZIndex = 3
+    btn.Parent = TabBar
+    return btn
+end
+
+local TAB_W = (WIN_W - 36) / 2
+local farmTab = makeTab("Auto Farm", 0, TAB_W)
+local miscTab = makeTab("Misc (READ ME)", TAB_W, TAB_W)
+
+local TabUnderline = Instance.new("Frame")
+TabUnderline.Size = UDim2.new(0, TAB_W - 40, 0, 3)
+TabUnderline.Position = UDim2.new(0, 20, 1, -4)
+TabUnderline.BackgroundColor3 = C.accent
+TabUnderline.BorderSizePixel = 0
+TabUnderline.ZIndex = 2
+TabUnderline.Parent = TabBar
+
+local TabUnderlineCorner = Instance.new("UICorner")
+TabUnderlineCorner.CornerRadius = UDim.new(1, 0)
+TabUnderlineCorner.Parent = TabUnderline
+
+local CONTENT_Y = TABBAR_Y + TABBAR_H + 10
+local Content = Instance.new("Frame")
+Content.Size = UDim2.new(1, -36, 1, -(CONTENT_Y + 20))
+Content.Position = UDim2.new(0, 18, 0, CONTENT_Y)
+Content.BackgroundTransparency = 1
+Content.Parent = Window
+
+-- ===== AUTO FARM TAB =====
+local FarmContent = Instance.new("Frame")
+FarmContent.Size = UDim2.new(1, 0, 1, 0)
+FarmContent.BackgroundTransparency = 1
+FarmContent.Parent = Content
+
+local TOGGLE_H = 124
+local TOGGLE_Y = 30
+
+local ToggleGlow = Instance.new("Frame")
+ToggleGlow.Size = UDim2.new(1, 0, 0, TOGGLE_H)
+ToggleGlow.Position = UDim2.new(0, 0, 0, TOGGLE_Y)
+ToggleGlow.BackgroundColor3 = C.accent
+ToggleGlow.BackgroundTransparency = 0.88
+ToggleGlow.BorderSizePixel = 0
+ToggleGlow.ZIndex = 0
+ToggleGlow.Parent = FarmContent
+
+local ToggleGlowCorner = Instance.new("UICorner")
+ToggleGlowCorner.CornerRadius = UDim.new(0, 16)
+ToggleGlowCorner.Parent = ToggleGlow
+
+local ToggleCard = Instance.new("Frame")
+ToggleCard.Size = UDim2.new(1, 0, 0, TOGGLE_H)
+ToggleCard.Position = UDim2.new(0, 0, 0, TOGGLE_Y)
+ToggleCard.BackgroundColor3 = C.row
+ToggleCard.BorderSizePixel = 0
+ToggleCard.ZIndex = 1
+ToggleCard.Parent = FarmContent
+
+local ToggleCardCorner = Instance.new("UICorner")
+ToggleCardCorner.CornerRadius = UDim.new(0, 16)
+ToggleCardCorner.Parent = ToggleCard
+
+local ToggleCardStroke = Instance.new("UIStroke")
+ToggleCardStroke.Color = C.accent
+ToggleCardStroke.Thickness = 1.2
+ToggleCardStroke.Transparency = 0.4
+ToggleCardStroke.Parent = ToggleCard
+
+local ToggleLabel = Instance.new("TextLabel")
+ToggleLabel.Size = UDim2.new(1, -120, 0, 28)
+ToggleLabel.Position = UDim2.new(0, 22, 0, 24)
+ToggleLabel.BackgroundTransparency = 1
+ToggleLabel.Text = "Auto Farm"
+ToggleLabel.TextColor3 = C.text
+ToggleLabel.Font = Enum.Font.GothamBold
+ToggleLabel.TextSize = 19
+ToggleLabel.TextXAlignment = Enum.TextXAlignment.Left
+ToggleLabel.Parent = ToggleCard
+
+local ToggleDesc = Instance.new("TextLabel")
+ToggleDesc.Size = UDim2.new(1, -120, 0, 18)
+ToggleDesc.Position = UDim2.new(0, 22, 0, 58)
+ToggleDesc.BackgroundTransparency = 1
+ToggleDesc.Text = "Teleport behind target and farm"
+ToggleDesc.TextColor3 = C.textDim
+ToggleDesc.Font = Enum.Font.Gotham
+ToggleDesc.TextSize = 12
+ToggleDesc.TextXAlignment = Enum.TextXAlignment.Left
+ToggleDesc.Parent = ToggleCard
+
+local ToggleStatus = Instance.new("TextLabel")
+ToggleStatus.Size = UDim2.new(1, -120, 0, 16)
+ToggleStatus.Position = UDim2.new(0, 22, 0, 84)
+ToggleStatus.BackgroundTransparency = 1
+ToggleStatus.Text = "ENABLED"
+ToggleStatus.TextColor3 = C.ok
+ToggleStatus.Font = Enum.Font.Code
+ToggleStatus.TextSize = 12
+ToggleStatus.TextXAlignment = Enum.TextXAlignment.Left
+ToggleStatus.Parent = ToggleCard
+
+local Track = Instance.new("Frame")
+Track.Size = UDim2.new(0, 64, 0, 34)
+Track.Position = UDim2.new(1, -86, 0.5, -17)
+Track.BackgroundColor3 = C.accent
+Track.BorderSizePixel = 0
+Track.Parent = ToggleCard
+
+local TrackCorner = Instance.new("UICorner")
+TrackCorner.CornerRadius = UDim.new(1, 0)
+TrackCorner.Parent = Track
+
+local Knob = Instance.new("Frame")
+Knob.Size = UDim2.new(0, 28, 0, 28)
+Knob.Position = UDim2.new(1, -32, 0.5, -14)
+Knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Knob.BorderSizePixel = 0
+Knob.Parent = Track
+
+local KnobCorner = Instance.new("UICorner")
+KnobCorner.CornerRadius = UDim.new(1, 0)
+KnobCorner.Parent = Knob
+
+local ToggleHit = Instance.new("TextButton")
+ToggleHit.Size = UDim2.new(1, 0, 1, 0)
+ToggleHit.BackgroundTransparency = 1
+ToggleHit.Text = ""
+ToggleHit.AutoButtonColor = false
+ToggleHit.ZIndex = 5
+ToggleHit.Parent = ToggleCard
+
+local function refreshToggle(animate)
+    local info = animate
+        and TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        or TweenInfo.new(0)
+    if Config.Enabled then
+        TweenService:Create(Track, info, {BackgroundColor3 = C.accent}):Play()
+        TweenService:Create(Knob, info, {
+            Position = UDim2.new(1, -32, 0.5, -14),
+            BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        }):Play()
+        ToggleGlow.BackgroundTransparency = 0.88
+        ToggleCardStroke.Color = C.accent
+        ToggleCardStroke.Transparency = 0.4
+        ToggleStatus.Text = "ENABLED"
+        ToggleStatus.TextColor3 = C.ok
+    else
+        TweenService:Create(Track, info, {BackgroundColor3 = Color3.fromRGB(50, 50, 66)}):Play()
+        TweenService:Create(Knob, info, {
+            Position = UDim2.new(0, 4, 0.5, -14),
+            BackgroundColor3 = Color3.fromRGB(175, 175, 195),
+        }):Play()
+        ToggleGlow.BackgroundTransparency = 1
+        ToggleCardStroke.Color = C.border
+        ToggleCardStroke.Transparency = 0.4
+        ToggleStatus.Text = "DISABLED"
+        ToggleStatus.TextColor3 = C.danger
+    end
+end
+
+pcall(refreshToggle, false)
+
+ToggleHit.MouseButton1Down:Connect(function()
+    Config.Enabled = not Config.Enabled
+    pcall(refreshToggle, true)
+end)
+
+-- ===== MISC (READ ME) TAB =====
+local MiscContent = Instance.new("Frame")
+MiscContent.Size = UDim2.new(1, 0, 1, 0)
+MiscContent.BackgroundTransparency = 1
+MiscContent.Visible = false
+MiscContent.Parent = Content
+
+local RulesScroll = Instance.new("ScrollingFrame")
+RulesScroll.Size = UDim2.new(1, 0, 1, 0)
+RulesScroll.BackgroundTransparency = 1
+RulesScroll.BorderSizePixel = 0
+RulesScroll.ScrollBarThickness = 4
+RulesScroll.ScrollBarImageColor3 = C.accent
+RulesScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+RulesScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+RulesScroll.Parent = MiscContent
+
+local RulesLayout = Instance.new("UIListLayout")
+RulesLayout.Parent = RulesScroll
+RulesLayout.SortOrder = Enum.SortOrder.LayoutOrder
+RulesLayout.Padding = UDim.new(0, 10)
+
+local RulesHeader = Instance.new("TextLabel")
+RulesHeader.Size = UDim2.new(1, 0, 0, 30)
+RulesHeader.BackgroundTransparency = 1
+RulesHeader.Text = "SCRIPT RULES"
+RulesHeader.TextColor3 = C.text
+RulesHeader.Font = Enum.Font.GothamBold
+RulesHeader.TextSize = 18
+RulesHeader.TextXAlignment = Enum.TextXAlignment.Left
+RulesHeader.LayoutOrder = 1
+RulesHeader.Parent = RulesScroll
+
+local RulesImage = Instance.new("Frame")
+RulesImage.Size = UDim2.new(1, 0, 0, 180)
+RulesImage.BackgroundColor3 = C.row
+RulesImage.BorderSizePixel = 0
+RulesImage.ClipsDescendants = true
+RulesImage.LayoutOrder = 2
+RulesImage.Parent = RulesScroll
+
+local RulesImageCorner = Instance.new("UICorner")
+RulesImageCorner.CornerRadius = UDim.new(0, 12)
+RulesImageCorner.Parent = RulesImage
+
+local RulesImageStroke = Instance.new("UIStroke")
+RulesImageStroke.Color = C.border
+RulesImageStroke.Thickness = 1
+RulesImageStroke.Parent = RulesImage
+
+-- ============================================================
+--  LOAD RULES IMAGE (downloads once, visible to everyone)
+-- ============================================================
+local function loadRulesImage()
+    if type(isfile) ~= "function" or type(writefile) ~= "function"
+       or type(getcustomasset) ~= "function" or type(game.HttpGet) ~= "function" then
+        return nil, "executor missing required functions"
+    end
+    if not isfile(RULES_IMAGE_FILE) then
+        local ok, data = pcall(function()
+            return game:HttpGet(RULES_IMAGE_URL, true)
+        end)
+        if not ok or type(data) ~= "string" or #data == 0 then
+            return nil, "download failed"
+        end
+        local wok, werr = pcall(function()
+            writefile(RULES_IMAGE_FILE, data)
+        end)
+        if not wok then
+            return nil, "write failed: " .. tostring(werr)
+        end
+    end
+    local ok, asset = pcall(function()
+        return getcustomasset(RULES_IMAGE_FILE)
+    end)
+    if ok and asset then
+        return asset, nil
+    end
+    return nil, "getcustomasset failed"
+end
+
+local asset, err = loadRulesImage()
+
+if asset then
+    local img = Instance.new("ImageLabel")
+    img.Size = UDim2.new(1, 0, 1, 0)
+    img.BackgroundTransparency = 1
+    img.Image = asset
+    img.ScaleType = Enum.ScaleType.Crop
+    img.Parent = RulesImage
+else
+    local ph = Instance.new("TextLabel")
+    ph.Size = UDim2.new(1, -20, 1, 0)
+    ph.Position = UDim2.new(0, 10, 0, 0)
+    ph.BackgroundTransparency = 1
+    ph.Text = "Image failed to load\n(" .. tostring(err or "unknown") .. ")"
+    ph.TextColor3 = C.textMute
+    ph.Font = Enum.Font.Code
+    ph.TextSize = 12
+    ph.TextWrapped = true
+    ph.Parent = RulesImage
+end
+
+local RULES = {
+    "Im not responsible for bans.",
+    "Don't share, leak, or give the script to anyone else (i can see all executions thru webhook)",
+    "Want to add someone? They pay 50% of the original price.",
+    "They can also just buy their own copy instead.",
+    "No refunds after receiving the script.",
+    "Dm me if you have any issues",
+    "By buying, you agree to these rules.",
+}
+
+for i, rule in ipairs(RULES) do
+    local Row = Instance.new("Frame")
+    Row.Size = UDim2.new(1, 0, 0, 62)
+    Row.BackgroundColor3 = C.row
+    Row.BorderSizePixel = 0
+    Row.LayoutOrder = 2 + i
+    Row.Parent = RulesScroll
+
+    local RC = Instance.new("UICorner")
+    RC.CornerRadius = UDim.new(0, 10)
+    RC.Parent = Row
+
+    local RS = Instance.new("UIStroke")
+    RS.Color = C.border
+    RS.Thickness = 1
+    RS.Transparency = 0.5
+    RS.Parent = Row
+
+    local AccentBar = Instance.new("Frame")
+    AccentBar.Size = UDim2.new(0, 3, 1, -18)
+    AccentBar.Position = UDim2.new(0, 0, 0, 9)
+    AccentBar.BackgroundColor3 = C.accent
+    AccentBar.BorderSizePixel = 0
+    AccentBar.Parent = Row
+
+    local AccentBarC = Instance.new("UICorner")
+    AccentBarC.CornerRadius = UDim.new(1, 0)
+    AccentBarC.Parent = AccentBar
+
+    local Num = Instance.new("TextLabel")
+    Num.Size = UDim2.new(0, 30, 0, 30)
+    Num.Position = UDim2.new(0, 14, 0.5, -15)
+    Num.BackgroundColor3 = C.accent
+    Num.BackgroundTransparency = 0.82
+    Num.BorderSizePixel = 0
+    Num.Text = tostring(i)
+    Num.TextColor3 = C.accent
+    Num.Font = Enum.Font.GothamBold
+    Num.TextSize = 14
+    Num.Parent = Row
+
+    local NumC = Instance.new("UICorner")
+    NumC.CornerRadius = UDim.new(1, 0)
+    NumC.Parent = Num
+
+    local RuleText = Instance.new("TextLabel")
+    RuleText.Size = UDim2.new(1, -66, 1, 0)
+    RuleText.Position = UDim2.new(0, 54, 0, 0)
+    RuleText.BackgroundTransparency = 1
+    RuleText.Text = rule
+    RuleText.TextColor3 = C.text
+    RuleText.Font = Enum.Font.Gotham
+    RuleText.TextSize = 13
+    RuleText.TextXAlignment = Enum.TextXAlignment.Left
+    RuleText.TextYAlignment = Enum.TextYAlignment.Center
+    RuleText.TextWrapped = true
+    RuleText.Parent = Row
+end
+
+local FooterSpace = Instance.new("Frame")
+FooterSpace.Size = UDim2.new(1, 0, 0, 10)
+FooterSpace.BackgroundTransparency = 1
+FooterSpace.LayoutOrder = 99
+FooterSpace.Parent = RulesScroll
+
+local function setTab(name)
+    if name == "Farm" then
+        FarmContent.Visible = true
+        MiscContent.Visible = false
+        farmTab.TextColor3 = C.text
+        miscTab.TextColor3 = C.textDim
+        TabUnderline.Position = UDim2.new(0, 20, 1, -4)
+    else
+        FarmContent.Visible = false
+        MiscContent.Visible = true
+        farmTab.TextColor3 = C.textDim
+        miscTab.TextColor3 = C.text
+        TabUnderline.Position = UDim2.new(0, TAB_W + 20, 1, -4)
+    end
+end
+
+farmTab.MouseButton1Down:Connect(function() setTab("Farm") end)
+miscTab.MouseButton1Down:Connect(function() setTab("Misc") end)
+
+setTab("Farm")
+
+local dragging = false
+local dragStart, startPos
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    local mouse = input.Position
+    local absPos = Window.AbsolutePosition
+    local absSize = Window.AbsoluteSize
+    if mouse.X >= absPos.X and mouse.X <= absPos.X + absSize.X
+       and mouse.Y >= absPos.Y and mouse.Y <= absPos.Y + TITLE_H then
+        if mouse.X >= absPos.X + absSize.X - 52 and mouse.Y <= absPos.Y + 48 then
+            return
+        end
+        dragging = true
+        dragStart = mouse
+        startPos = Window.Position
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = false
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local d = input.Position - dragStart
+        Window.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + d.X,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y
+        )
+    end
+end)
+
+getgenv().__AutoFarmCleanup = function()
+    pcall(function() steppedConn:Disconnect() end)
+    pcall(function() if targetConn then targetConn:Disconnect() end end)
+    pcall(function() ScreenGui:Destroy() end)
+end
+
+print("[Custom Auto Farm Script] loaded — Made For .bucketsrpro")
